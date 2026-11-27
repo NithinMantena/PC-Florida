@@ -2,19 +2,27 @@
   One-time setup of the hosted Florida P&C API on this PC (replaces the manual
   steps in docs/SUPABASE.md and docs/INTEGRATIONS.md). Safe to re-run.
 
-    powershell -ExecutionPolicy Bypass -File .\scripts\connect-supabase.ps1
+    powershell -ExecutionPolicy Bypass -File .\scripts\connect-supabase.ps1 -ProjectRef <the project's reference>
 
   You are asked for one thing: a Supabase personal access token
   (https://supabase.com/dashboard/account/tokens). It is read hidden, never
-  printed, and stored only as the SUPABASE_ACCESS_TOKEN GitHub secret.
+  printed, used only while this script runs and stored nowhere. Such a token can
+  administer every project on the account, so it is NOT put in the GitHub
+  repository's secrets (and an old one found there is removed). Delete the
+  token in the dashboard when the script has finished.
 
   What it does:
     1. runs supabase/flpc.sql in the project (Management API = SQL Editor)
+    1b. gives the function its own database login, flpc_app (it owns schema flpc
+       and nothing else), puts that connection in the function's secret
+       FLPC_DB_URL, and checks that flpc_app and flpc_reader hold nothing
+       outside flpc. The function never connects as the project's own login.
     2. creates API tokens: github-loader (load), chatbots (claude.ai/ChatGPT URL),
        local (OpenClaw, Docker MCP and Claude Code on this PC). Existing
        chatbots/local tokens are kept when this PC still has them.
-    3. sets GitHub secrets SUPABASE_PROJECT_REF, SUPABASE_ACCESS_TOKEN, FLPC_LOAD_TOKEN
-    4. runs the `supabase` workflow (deploy function + load data) and checks /health
+    3. sets GitHub secrets SUPABASE_PROJECT_REF and FLPC_LOAD_TOKEN
+    4. deploys the function from this PC, runs the `supabase` workflow (loads the
+       data) and checks /health
     5. this PC: flpc CLI + config, OpenClaw skill, Docker MCP profile server, Claude Code MCP
     6. prints the claude.ai / ChatGPT connector URL (and copies it to the clipboard)
 
@@ -22,7 +30,13 @@
 #>
 [CmdletBinding()]
 param(
-  [string]$ProjectRef = "ijwafrfvsojhouebgzkh",      # the reading list project
+  [Parameter(Mandatory = $true)]
+  [ValidatePattern('^[a-z]{20}$')]
+  [string]$ProjectRef,                               # the Supabase project to host it in (its reference ID)
+  [string]$DbHost = "",                              # default db.<ProjectRef>.supabase.co; or the pooler's host
+  [int]$DbPort = 5432,
+  [string]$DbUser = "flpc_app",                      # through the pooler: flpc_app.<ProjectRef>
+  [switch]$RotateAppLogin,                           # give flpc_app a new password even if the function already has one
   [string]$Repo = "NithinMantena/PC-Florida",
   [string]$DockerProfile = "nithin_mantena",
   [string]$OpenClawSkills = "$HOME\.openclaw\workspace\skills",
@@ -122,6 +136,33 @@ $owner = (Invoke-Sql "select tableowner from pg_tables where schemaname = 'flpc'
 Ok "schema flpc ready (tables owned by $owner)"
 
 # ---------------------------------------------------------------------------
+Step "1b. The function's own database login (flpc_app)"
+# The function may only ever connect as flpc_app. Its password is made here, set on the role,
+# and put straight into the function's secret: it is never shown and never written to disk.
+$haveSecret = $false
+try { $haveSecret = [bool]((Invoke-RestMethod -Uri "$Api/secrets" -Headers $Headers) | Where-Object { $_.name -eq "FLPC_DB_URL" }) } catch { $haveSecret = $false }
+if ($RotateAppLogin -or -not $haveSecret) {
+  $bytes = New-Object byte[] 32
+  [System.Security.Cryptography.RandomNumberGenerator]::Create().GetBytes($bytes)
+  $appPw = -join ($bytes | ForEach-Object { $_.ToString("x2") })      # hex only: safe inside the SQL and the address
+  Invoke-Sql "alter role flpc_app login password '$appPw'" | Out-Null
+  if (-not $DbHost) { $DbHost = "db.$ProjectRef.supabase.co" }
+  if ($DbUser -notmatch '^flpc_app(\.[a-z]{20})?$') { throw "-DbUser must be flpc_app, or flpc_app.<ProjectRef> through the pooler." }
+  $secretBody = $Utf8.GetBytes((ConvertTo-Json -Compress -InputObject @(@{ name = "FLPC_DB_URL"; value = "postgresql://${DbUser}:${appPw}@${DbHost}:${DbPort}/postgres" })))
+  try {
+    Invoke-RestMethod -Method Post -Uri "$Api/secrets" -Headers $Headers -ContentType "application/json; charset=utf-8" -Body $secretBody | Out-Null
+  } catch { throw "Could not set the function's secret FLPC_DB_URL ($($_.Exception.Message))." }
+  $appPw = $null; $secretBody = $null
+  Ok "flpc_app has a new password; the function's secret FLPC_DB_URL is set"
+} else { Ok "the function already has FLPC_DB_URL (use -RotateAppLogin to replace it)" }
+$held = @(Invoke-Sql ([System.IO.File]::ReadAllText((Join-Path $RepoRoot "supabase\verify-roles.sql"), $Utf8)))
+if ($held.Count -gt 0) {
+  $held | ForEach-Object { Note ("{0}: {1} {2}" -f $_.role, $_.what, $_.detail) }
+  throw "flpc_app or flpc_reader holds a right outside schema flpc (listed above). Remove it before going on: these logins must reach nothing else in the project."
+}
+Ok "flpc_app and flpc_reader hold nothing outside schema flpc"
+
+# ---------------------------------------------------------------------------
 Step "2. API tokens"
 function Test-TokenActive([string]$Token) {
   if (-not $Token) { return $false }
@@ -159,14 +200,31 @@ Write-PrivateJson $ConnectorConfig ([ordered]@{ url = "$Base/k/$chatToken/mcp"; 
 # ---------------------------------------------------------------------------
 Step "3. GitHub secrets"
 Invoke-WithStdin "gh" "secret set SUPABASE_PROJECT_REF --repo $Repo" $ProjectRef
-Invoke-WithStdin "gh" "secret set SUPABASE_ACCESS_TOKEN --repo $Repo" $pat
 Invoke-WithStdin "gh" "secret set FLPC_LOAD_TOKEN --repo $Repo" $loadToken
-Ok "SUPABASE_PROJECT_REF, SUPABASE_ACCESS_TOKEN, FLPC_LOAD_TOKEN"
-$pat = $null; $loadToken = $null
+Ok "SUPABASE_PROJECT_REF, FLPC_LOAD_TOKEN"
+$loadToken = $null
+# An account-wide access token does not belong in a public repository's settings. One left by
+# an earlier version of this script is removed; delete that token in the Supabase dashboard too.
+if ((Invoke-Quiet { gh secret delete SUPABASE_ACCESS_TOKEN --repo $Repo }) -eq 0) {
+  Note "Removed the old SUPABASE_ACCESS_TOKEN secret from $Repo. Delete that token at https://supabase.com/dashboard/account/tokens as well."
+}
 
 # ---------------------------------------------------------------------------
+Step "4a. Deploy the function (from this PC)"
+$env:SUPABASE_ACCESS_TOKEN = $pat
+try {
+  Push-Location $RepoRoot
+  $code = Invoke-Quiet { npx -y supabase@2.118.0 functions deploy flpc --project-ref $ProjectRef --no-verify-jwt --use-api }
+  if ($code -ne 0) { throw "deploying the flpc function failed (run it by hand to see why: docs/SUPABASE.md, 'Deploying the function')" }
+} finally {
+  Pop-Location
+  Remove-Item Env:SUPABASE_ACCESS_TOKEN -ErrorAction SilentlyContinue
+  $pat = $null; $Headers = $null
+}
+Ok "function deployed"
+
 if (-not $SkipWorkflow) {
-  Step "4. Deploy the function and load the data (GitHub Actions: supabase)"
+  Step "4b. Load the data (GitHub Actions: supabase)"
   $since = (Get-Date).ToUniversalTime().AddSeconds(-5)
   gh workflow run supabase.yml --repo $Repo --ref main | Out-Null
   if ($LASTEXITCODE -ne 0) { throw "could not start the supabase workflow" }
@@ -183,7 +241,7 @@ if (-not $SkipWorkflow) {
     gh run view $runId --repo $Repo --log-failed | Select-Object -Last 40
     throw "the supabase workflow failed (log above)"
   }
-  Ok "deployed and loaded"
+  Ok "loaded"
 }
 
 $health = Invoke-RestMethod "$Base/health"

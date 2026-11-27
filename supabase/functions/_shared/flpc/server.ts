@@ -214,9 +214,27 @@ export function createHandler(deps: AppDeps): (req: Request) => Promise<Response
 }
 
 /**
+ * The connection the function may use: its own login's, and nothing broader.
+ * A connection as `postgres` (or the pooler's `postgres.<ref>`) or as
+ * `supabase_admin` is refused, so a mis-set secret cannot quietly give this
+ * code the whole project. The message names no part of the value.
+ */
+export function appDbUrl(value: string | undefined): string {
+  if (!value) throw new Error("FLPC_DB_URL is not set. Run scripts/connect-supabase.ps1: the function connects as its own login, flpc_app, never as the project's.");
+  let user = "";
+  try {
+    user = decodeURIComponent(new URL(value).username);
+  } catch {
+    throw new Error("FLPC_DB_URL is not a connection address.");
+  }
+  if (user.split(".")[0] !== "flpc_app") throw new Error("FLPC_DB_URL must be the connection of the login flpc_app.");
+  return value;
+}
+
+/**
  * Lazily connects as flpc_reader for run_sql. Its random password lives in
- * flpc.secrets (set by supabase/flpc.sql); the user name follows the owner
- * URL's form (`postgres` -> `flpc_reader`, pooler `postgres.<ref>` -> `flpc_reader.<ref>`).
+ * flpc.secrets (set by supabase/flpc.sql); the user name follows the
+ * function's own URL's form (`flpc_app` -> `flpc_reader`, pooler `flpc_app.<ref>` -> `flpc_reader.<ref>`).
  */
 export function readerFactory(ownerUrl: string, db: Db, open: (url: string) => Db & { end?: () => Promise<void> }) {
   let current: Promise<Db | null> | null = null;

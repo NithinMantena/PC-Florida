@@ -1,16 +1,20 @@
 name: supabase
 
-# Keeps the hosted API current:
-#   deploy  the `flpc` Edge Function   (needs SUPABASE_ACCESS_TOKEN + SUPABASE_PROJECT_REF)
-#   load    the data from the .xlsx    (needs SUPABASE_PROJECT_REF + FLPC_LOAD_TOKEN)
-# Both are idempotent. Adding a quarter = commit its workbook(s) to main.
-# Until the secrets exist the steps are skipped with a notice (see docs/SUPABASE.md).
+# Keeps the hosted data current: rebuilds the dataset from the .xlsx files and
+# replaces the hosted copy (needs SUPABASE_PROJECT_REF or FLPC_URL, and FLPC_LOAD_TOKEN).
+# Idempotent. Adding a quarter = commit its workbook(s) to main.
+#
+# This workflow does NOT deploy the Edge Function, and the repository holds no
+# Supabase access token: such a token can administer every project on the
+# account, which is too much to keep in a public repository's settings. The
+# function is deployed from the owner's PC (scripts/connect-supabase.ps1, or
+# docs/SUPABASE.md "Deploying the function"). The load token can do one thing:
+# replace this public dataset.
 
 on:
   push:
     branches: [main]
     paths:
-      - "supabase/**"
       - "*.xlsx"
       - "etl/**"
       - "config/**"
@@ -22,27 +26,7 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  deploy:
-    runs-on: ubuntu-latest
-    env:
-      SUPABASE_ACCESS_TOKEN: ${{ secrets.SUPABASE_ACCESS_TOKEN }}
-      PROJECT_REF: ${{ secrets.SUPABASE_PROJECT_REF }}
-    steps:
-      - id: gate
-        run: |
-          if [ -n "$SUPABASE_ACCESS_TOKEN" ] && [ -n "$PROJECT_REF" ]; then echo "run=true" >> "$GITHUB_OUTPUT"
-          else echo "::notice::deploy skipped: add the SUPABASE_ACCESS_TOKEN and SUPABASE_PROJECT_REF repository secrets"; fi
-      - if: steps.gate.outputs.run == 'true'
-        uses: actions/checkout@v4
-      - if: steps.gate.outputs.run == 'true'
-        uses: supabase/setup-cli@v1
-        with:
-          version: latest
-      - if: steps.gate.outputs.run == 'true'
-        run: supabase functions deploy flpc --project-ref "$PROJECT_REF" --no-verify-jwt --use-api
-
   load:
-    needs: deploy
     runs-on: ubuntu-latest
     env:
       FLPC_URL: ${{ secrets.FLPC_URL }}

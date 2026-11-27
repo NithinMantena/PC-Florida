@@ -28,8 +28,8 @@ table to CSV.
 
 ## Chatbot API / MCP server (Claude, ChatGPT, OpenClaw, ...)
 
-The same dataset is served to LLMs by a hosted API: a Supabase Edge Function in the
-(shared, free-tier) reading list project, with its own `flpc` Postgres schema. It
+The same dataset is served to LLMs by a hosted API: a Supabase Edge Function in a
+Supabase project it may share with other apps, with its own `flpc` Postgres schema and its own database login. It
 exposes 8 tools: catalog, company search, time series, period-over-period change
 attribution, rankings/market share, company profile, market overview and read-only
 SQL. Together they cover any company or group, metric, policy type and quarter, with

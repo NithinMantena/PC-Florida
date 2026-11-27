@@ -1,0 +1,8 @@
+{
+  "dataset": "florida_pc",
+  "title": "Florida residential P&C insurance market (FLOIR QUASR / Quarterly-MIR)",
+  "description": "Quarterly, by company and policy type, from 2022Q2: policies in force, exposure, premium, new, cancelled and non-renewed policies, claims and lawsuits. Public regulator data.",
+  "source": "Florida Office of Insurance Regulation workbooks; rebuilt from the files in the PC-Florida repository on every load.",
+  "served_by": "own_tools",
+  "tools_note": "Use the florida-pc tools, not data_query. Start with get_catalog; then timeseries, compare_periods, rank, company_profile, market_overview, find_companies."
+}

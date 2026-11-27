@@ -5,15 +5,19 @@
 // .github/workflows/supabase.yml does this on every push to main):
 //   supabase functions deploy flpc --project-ref <ref> --no-verify-jwt
 //
-// Environment (provided by Supabase): SUPABASE_URL, SUPABASE_DB_URL.
-// Optional secrets: FLPC_PUBLIC_URL (advertised base URL), FLPC_DB_URL
-// (overrides SUPABASE_DB_URL, e.g. a pooler connection string).
+// Environment: SUPABASE_URL (provided by Supabase), and the secret FLPC_DB_URL:
+// the connection of the function's own login, flpc_app, which owns schema flpc
+// and has no rights anywhere else (supabase/flpc.sql; set by
+// scripts/connect-supabase.ps1). Optional: FLPC_PUBLIC_URL (advertised base URL).
+//
+// SUPABASE_DB_URL, which Supabase gives every function, is the project's
+// `postgres` login and can reach every schema in the project. This function
+// never uses it: without FLPC_DB_URL it refuses to start.
 
 import { connect, pgDb } from "../_shared/flpc/pg.ts";
-import { createHandler, readerFactory } from "../_shared/flpc/server.ts";
+import { appDbUrl, createHandler, readerFactory } from "../_shared/flpc/server.ts";
 
-const dbUrl = Deno.env.get("FLPC_DB_URL") || Deno.env.get("SUPABASE_DB_URL");
-if (!dbUrl) throw new Error("SUPABASE_DB_URL is not set");
+const dbUrl = appDbUrl(Deno.env.get("FLPC_DB_URL"));
 
 const db = pgDb(connect(dbUrl));
 const baseUrl = (Deno.env.get("FLPC_PUBLIC_URL") ||

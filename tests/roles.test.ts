@@ -1,0 +1,109 @@
+// The function's own login, flpc_app, and the read-only login, flpc_reader:
+// what they own, and that neither can reach anything outside schema flpc.
+// In a real project other apps' tables sit beside this one.
+
+import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import { after, before, test } from "node:test";
+import { connect, type Sql } from "../supabase/functions/_shared/flpc/pg.ts";
+import { appDbUrl } from "../supabase/functions/_shared/flpc/server.ts";
+import { dropTestDatabase, REPO, testDatabase } from "./helpers.ts";
+
+let sql: Sql;
+let app: Sql;
+let reader: Sql;
+const as = (admin: string, user: string, password: string) => {
+  const u = new URL(admin);
+  u.username = user;
+  u.password = password;
+  return u.toString();
+};
+
+before(async () => {
+  let url: string;
+  ({ sql, url } = await testDatabase());
+  // Another app's data in the same database, as in a shared project.
+  await sql.unsafe(`
+    create schema if not exists other_app;
+    create table if not exists other_app.ledger (id int primary key, note text);
+    insert into other_app.ledger values (1, 'not for flpc') on conflict do nothing;
+    create table if not exists public.notes (id int primary key, note text);
+    insert into public.notes values (1, 'not for flpc') on conflict do nothing;
+    revoke all on public.notes from public;
+  `);
+  await sql.unsafe("alter role flpc_app login password 'flpc-test-only'");
+  app = connect(as(url, "flpc_app", "flpc-test-only"), { max: 1 });
+  const [{ value }] = await sql.unsafe("select value from flpc.secrets where key = 'reader_password'");
+  reader = connect(as(url, "flpc_reader", value as string), { max: 1 });
+});
+after(async () => {
+  await app.end();
+  await reader.end();
+  await sql.unsafe("drop schema if exists other_app cascade; drop table if exists public.notes");
+  await dropTestDatabase(sql);
+});
+
+test("flpc_app owns schema flpc and everything in it", async () => {
+  const notOwned = await sql.unsafe(`
+    select c.oid::regclass::text as name from pg_class c
+     where c.relnamespace = 'flpc'::regnamespace and c.relkind in ('r', 'p', 'v', 'm') and c.relowner <> 'flpc_app'::regrole
+    union all
+    select p.oid::regprocedure::text from pg_proc p where p.pronamespace = 'flpc'::regnamespace and p.proowner <> 'flpc_app'::regrole
+    union all
+    select n.nspname from pg_namespace n where n.nspname = 'flpc' and n.nspowner <> 'flpc_app'::regrole`);
+  assert.deepEqual([...notOwned], []);
+  // It can do its work: read, write and reload its own tables.
+  assert.ok(Number((await app.unsafe("select count(*)::int as n from flpc.facts"))[0].n) > 0);
+  await app.unsafe("insert into flpc.meta (key, value) values ('role_test', 'x') on conflict (key) do update set value = excluded.value");
+  await app.unsafe("delete from flpc.meta where key = 'role_test'");
+});
+
+test("neither login can reach anything outside flpc", async () => {
+  for (const [who, conn] of [["flpc_app", app], ["flpc_reader", reader]] as const) {
+    for (const statement of [
+      "select * from other_app.ledger",
+      "select * from public.notes",
+      "insert into public.notes values (2, 'x')",
+      "create table public.made_by_flpc (id int)",
+      "create schema made_by_flpc",
+      "create role made_by_flpc",
+      "set role postgres",
+      "copy (select 1) to program 'echo'",
+    ]) {
+      await assert.rejects(() => conn.unsafe(statement), /permission denied|must be|not permitted|read-only|cannot execute/i, `${who}: ${statement}`);
+    }
+  }
+  // The read-only login cannot write flpc either, nor read its tokens or secrets.
+  for (const statement of ["delete from flpc.facts", "select * from flpc.api_tokens", "select * from flpc.secrets"]) {
+    await assert.rejects(() => reader.unsafe(statement), /permission denied|read-only/i, statement);
+  }
+  // The check the set-up script runs agrees: nothing held outside flpc.
+  const held = await sql.unsafe(readFileSync(`${REPO}supabase/verify-roles.sql`, "utf8"));
+  assert.deepEqual([...held], []);
+});
+
+test("the check notices a right that should not be there", async () => {
+  await sql.unsafe("grant select on other_app.ledger to flpc_reader; grant usage on schema other_app to flpc_reader");
+  try {
+    const held = [...(await sql.unsafe(readFileSync(`${REPO}supabase/verify-roles.sql`, "utf8")))].map((r) => `${r.role}: ${r.what} ${r.detail}`);
+    assert.ok(held.some((h) => h.startsWith("flpc_reader: can SELECT table") && h.includes("other_app.ledger")), held.join(" | "));
+    assert.ok(held.some((h) => h === "flpc_reader: can use schema other_app"), held.join(" | "));
+  } finally {
+    await sql.unsafe("revoke select on other_app.ledger from flpc_reader; revoke usage on schema other_app from flpc_reader");
+  }
+});
+
+test("the function accepts only its own login's connection", () => {
+  assert.equal(appDbUrl("postgresql://flpc_app:pw@db.example.supabase.co:5432/postgres"), "postgresql://flpc_app:pw@db.example.supabase.co:5432/postgres");
+  assert.ok(appDbUrl("postgresql://flpc_app.abcdefgh:pw@aws-0-us-east-1.pooler.supabase.com:6543/postgres"));
+  assert.throws(() => appDbUrl(undefined), /FLPC_DB_URL is not set/);
+  assert.throws(() => appDbUrl(""), /FLPC_DB_URL is not set/);
+  assert.throws(() => appDbUrl("not a url"), /not a connection address/);
+  for (const user of ["postgres", "postgres.abcdefgh", "supabase_admin", "flpc_reader", "flpc_app2", ""]) {
+    assert.throws(
+      () => appDbUrl(`postgresql://${user}:SECRET-PASSWORD@db.example.supabase.co:5432/postgres`),
+      (e: Error) => /must be the connection of the login flpc_app/.test(e.message) && !e.message.includes("SECRET-PASSWORD"),
+      user,
+    );
+  }
+});

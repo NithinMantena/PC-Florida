@@ -12,6 +12,7 @@ import { bundleStats, dropTestDatabase, REPO, testDatabase } from "./helpers.ts"
 const DATA = bundleStats(); // what the ETL built from the workbooks in the repo
 
 let sql: Sql;
+let appSql: Sql;
 let handle: (req: Request) => Promise<Response>;
 let readToken: string;
 let loadToken: string;
@@ -19,9 +20,17 @@ const readers: Sql[] = [];
 const BASE = "https://example.supabase.co/functions/v1/flpc";
 
 before(async () => {
-  let url: string;
-  ({ sql, url } = await testDatabase());
-  const db = pgDb(sql);
+  let adminUrl: string;
+  ({ sql, url: adminUrl } = await testDatabase());
+  // The handler runs as the function does when hosted: as its own login, flpc_app, which
+  // owns schema flpc and nothing else. `sql` stays the administrator, for set-up only.
+  await sql.unsafe("ALTER ROLE flpc_app LOGIN PASSWORD 'flpc-test-only'");
+  const appUrl = new URL(adminUrl);
+  appUrl.username = "flpc_app";
+  appUrl.password = "flpc-test-only";
+  const url = appUrl.toString();
+  appSql = connect(url);
+  const db = pgDb(appSql);
   const mk = async (name: string, scopes: string) =>
     (await sql.unsafe(`SELECT token FROM flpc.create_token('${name}', 30, '${scopes}')`))[0].token as string;
   await sql.unsafe("DELETE FROM flpc.api_tokens");
@@ -41,6 +50,7 @@ before(async () => {
 });
 after(async () => {
   for (const r of readers) await r.end();
+  await appSql.end();
   await dropTestDatabase(sql);
 });
 

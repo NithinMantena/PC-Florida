@@ -24,7 +24,7 @@ flowchart TD
     ETL -- "--push: gzip bundle, load token" --> Load["/admin/load"]
     GH[GitHub Action on push to main] --> ETL
     GH -- deploy --> Fn
-    subgraph Supabase project shared with the reading list
+    subgraph Supabase project, which other apps may share
       Fn[Edge Function flpc] --> PG[(Postgres schema flpc)]
       Load --> Fn
     end
@@ -35,11 +35,13 @@ flowchart TD
     Client -- "/api/*" --> Fn
 ```
 
-The hosted API is a Supabase Edge Function (Deno, TypeScript) in the existing
-free-tier project that also serves the reading list. Its data lives in a separate
-Postgres schema, `flpc`. The function connects to Postgres directly through
-`SUPABASE_DB_URL`, so the schema never has to be exposed through the project's REST
-API. The reading list's anon and authenticated keys cannot reach it.
+The hosted API is a Supabase Edge Function (Deno, TypeScript) in a Supabase project
+that other apps may share. Its data lives in a separate Postgres schema, `flpc`. The
+function connects to Postgres directly, as its own login `flpc_app` (the secret
+`FLPC_DB_URL`), so the schema never has to be exposed through the project's REST API
+and the function can reach nothing else in the project. It never uses
+`SUPABASE_DB_URL`, the project's own login, and will not start without `FLPC_DB_URL`.
+The project's anon and authenticated keys cannot reach the schema.
 
 The Python server in `api/` (FastAPI + MCP over SQLite, Docker) is kept as the
 self-hosted/offline option. Both engines answer identically, and CI enforces that
@@ -125,7 +127,9 @@ metrics from the summed columns, so ratios are always ratio-of-sums.
 - **Platform JWT check off** (`verify_jwt = false`): connectors send our token, not
   a Supabase JWT. Every route except `/`, `/health` and `/openapi.json` requires a
   token.
-- **Isolation from the reading list:** the `flpc` schema has row-level security
+- **Isolation from the function's side:** `flpc_app` owns schema `flpc` and holds no
+  right anywhere else in the project; `supabase/verify-roles.sql` checks it (no rows).
+- **Isolation from the other apps' side:** the `flpc` schema has row-level security
   enabled, no grants to `anon`/`authenticated`/`public`, and is not an exposed API
   schema.
 - **`run_sql`:** the query runs on a separate connection that logs in as

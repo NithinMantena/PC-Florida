@@ -291,3 +291,62 @@ begin
     end if;
   end loop;
 end $$;
+
+-- ---------------------------------------------------------------------------
+-- The function's own login: flpc_app.
+--
+-- The Edge Function must not connect as the project's `postgres` role: that
+-- role can read and write every schema in the project, and this code comes
+-- from a public repository. flpc_app owns schema flpc and everything in it,
+-- and has no rights anywhere else. The function is given its connection as
+-- the secret FLPC_DB_URL and refuses to start without it.
+--
+-- The role is created without a password, so it cannot log in until the
+-- set-up script (scripts/connect-supabase.ps1) gives it a random one and puts
+-- the connection string in the function's secrets. Re-running this file keeps
+-- the password.
+--
+-- This section stays last: anything created above by whoever ran this file is
+-- handed to flpc_app here.
+-- ---------------------------------------------------------------------------
+do $$
+begin
+  if not exists (select 1 from pg_roles where rolname = 'flpc_app') then
+    create role flpc_app nologin noinherit connection limit 6;
+  end if;
+end $$;
+alter role flpc_app noinherit connection limit 6;
+alter role flpc_app set statement_timeout = '60s';
+alter role flpc_app set idle_in_transaction_session_timeout = '30s';
+
+-- Whoever runs this file must be able to hand objects over, and still manage them afterwards.
+-- From Postgres 16 that takes the right to SET ROLE to flpc_app, which the role's creator does
+-- not have until it is granted (the creator only has the right to administer the role).
+do $$
+begin
+  if current_setting('server_version_num')::int >= 160000 then
+    execute format('grant flpc_app to %I with set true, inherit true', current_user);
+  elsif not pg_has_role(current_user, 'flpc_app', 'member') then
+    execute format('grant flpc_app to %I', current_user);
+  end if;
+end $$;
+
+alter schema flpc owner to flpc_app;
+do $$
+declare o record;
+begin
+  for o in select c.oid::regclass as name, c.relkind from pg_class c
+            where c.relnamespace = 'flpc'::regnamespace and c.relkind in ('r', 'p', 'v', 'm', 'S')
+              and c.relowner <> 'flpc_app'::regrole
+              -- a sequence owned by a column moves with its table
+              and not (c.relkind = 'S' and exists (select 1 from pg_depend d where d.objid = c.oid and d.deptype in ('a', 'i')))
+  loop
+    execute format('alter %s %s owner to flpc_app',
+                   case o.relkind when 'v' then 'view' when 'm' then 'materialized view' when 'S' then 'sequence' else 'table' end, o.name);
+  end loop;
+  for o in select p.oid::regprocedure as name, p.prokind from pg_proc p
+            where p.pronamespace = 'flpc'::regnamespace and p.proowner <> 'flpc_app'::regrole
+  loop
+    execute format('alter %s %s owner to flpc_app', case o.prokind when 'p' then 'procedure' else 'function' end, o.name);
+  end loop;
+end $$;
