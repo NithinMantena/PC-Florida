@@ -344,9 +344,25 @@ begin
     execute format('alter %s %s owner to flpc_app',
                    case o.relkind when 'v' then 'view' when 'm' then 'materialized view' when 'S' then 'sequence' else 'table' end, o.name);
   end loop;
+  -- The functions that make and revoke tokens use pgcrypto, which lives in schema
+  -- `extensions`. flpc_app has no right to that schema and is not given one. Those
+  -- functions are only ever run by whoever sets this up (never by the Edge Function), so
+  -- they stay with that role; nobody else may execute them.
   for o in select p.oid::regprocedure as name, p.prokind from pg_proc p
             where p.pronamespace = 'flpc'::regnamespace and p.proowner <> 'flpc_app'::regrole
+              and p.prosrc !~ 'extensions\.'
   loop
     execute format('alter %s %s owner to flpc_app', case o.prokind when 'p' then 'procedure' else 'function' end, o.name);
+  end loop;
+end $$;
+
+-- flpc_app may not run the set-up-only functions, and needs no right to do so.
+do $$
+declare f record;
+begin
+  for f in select p.oid::regprocedure as name from pg_proc p
+            where p.pronamespace = 'flpc'::regnamespace and p.prosrc ~ 'extensions\.'
+  loop
+    execute format('revoke all on function %s from public, flpc_app, flpc_reader', f.name);
   end loop;
 end $$;

@@ -86,6 +86,23 @@ function Write-PrivateJson([string]$Path, $Object) {
   New-Item -ItemType Directory -Force $ConfigDir | Out-Null
   [System.IO.File]::WriteAllText($Path, ($Object | ConvertTo-Json) + "`n", $Utf8)   # no BOM: Node reads it
 }
+# What Postgres stores for a password (SCRAM-SHA-256, RFC 5803), worked out here so that the
+# password itself is never sent to the database, where a statement can reach the logs.
+function New-ScramVerifier([string]$Password) {
+  $salt = New-Object byte[] 16
+  [System.Security.Cryptography.RandomNumberGenerator]::Create().GetBytes($salt)
+  $iterations = 4096
+  $kdf = New-Object System.Security.Cryptography.Rfc2898DeriveBytes($Utf8.GetBytes($Password), $salt, $iterations, [System.Security.Cryptography.HashAlgorithmName]::SHA256)
+  $salted = $kdf.GetBytes(32); $kdf.Dispose()
+  $hmac = New-Object System.Security.Cryptography.HMACSHA256 -ArgumentList (, $salted)
+  $clientKey = $hmac.ComputeHash($Utf8.GetBytes("Client Key"))
+  $serverKey = $hmac.ComputeHash($Utf8.GetBytes("Server Key"))
+  $hmac.Dispose()
+  $sha = [System.Security.Cryptography.SHA256]::Create()
+  $storedKey = $sha.ComputeHash($clientKey); $sha.Dispose()
+  return 'SCRAM-SHA-256${0}:{1}${2}:{3}' -f $iterations, [Convert]::ToBase64String($salt), [Convert]::ToBase64String($storedKey), [Convert]::ToBase64String($serverKey)
+}
+
 function Sha256Hex([string]$s) {
   $h = [System.Security.Cryptography.SHA256]::Create().ComputeHash($Utf8.GetBytes($s))
   return -join ($h | ForEach-Object { $_.ToString("x2") })
@@ -141,11 +158,14 @@ Step "1b. The function's own database login (flpc_app)"
 # and put straight into the function's secret: it is never shown and never written to disk.
 $haveSecret = $false
 try { $haveSecret = [bool]((Invoke-RestMethod -Uri "$Api/secrets" -Headers $Headers) | Where-Object { $_.name -eq "FLPC_DB_URL" }) } catch { $haveSecret = $false }
-if ($RotateAppLogin -or -not $haveSecret) {
+# A login made by flpc.sql has no password yet, whatever secret an earlier attempt left behind.
+$canLogin = [bool]((Invoke-Sql "select rolcanlogin as ok from pg_roles where rolname = 'flpc_app'").ok)
+if ($RotateAppLogin -or -not $haveSecret -or -not $canLogin) {
   $bytes = New-Object byte[] 32
   [System.Security.Cryptography.RandomNumberGenerator]::Create().GetBytes($bytes)
   $appPw = -join ($bytes | ForEach-Object { $_.ToString("x2") })      # hex only: safe inside the SQL and the address
-  Invoke-Sql "alter role flpc_app login password '$appPw'" | Out-Null
+  # Only the verifier goes to the database. Its characters (letters, digits, + / = $ :) need no escaping.
+  Invoke-Sql ("alter role flpc_app login password '{0}'" -f (New-ScramVerifier $appPw)) | Out-Null
   if (-not $DbHost) { $DbHost = "db.$ProjectRef.supabase.co" }
   if ($DbUser -notmatch '^flpc_app(\.[a-z]{20})?$') { throw "-DbUser must be flpc_app, or flpc_app.<ProjectRef> through the pooler." }
   $secretBody = $Utf8.GetBytes((ConvertTo-Json -Compress -InputObject @(@{ name = "FLPC_DB_URL"; value = "postgresql://${DbUser}:${appPw}@${DbHost}:${DbPort}/postgres" })))

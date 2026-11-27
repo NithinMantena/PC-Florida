@@ -49,9 +49,23 @@ test("flpc_app owns schema flpc and everything in it", async () => {
      where c.relnamespace = 'flpc'::regnamespace and c.relkind in ('r', 'p', 'v', 'm') and c.relowner <> 'flpc_app'::regrole
     union all
     select p.oid::regprocedure::text from pg_proc p where p.pronamespace = 'flpc'::regnamespace and p.proowner <> 'flpc_app'::regrole
+       and p.prosrc !~ 'extensions[.]'
     union all
     select n.nspname from pg_namespace n where n.nspname = 'flpc' and n.nspowner <> 'flpc_app'::regrole`);
   assert.deepEqual([...notOwned], []);
+  // The functions that make and revoke tokens use pgcrypto in schema `extensions`, which
+  // flpc_app has no right to. They are for set-up only: they stay with whoever set this up,
+  // still work for that role, and the function's login may not run them.
+  const setUpOnly = [...(await sql.unsafe(`
+    select p.proname, p.proowner = 'flpc_app'::regrole as app_owns, has_function_privilege('flpc_app', p.oid, 'execute') as app_runs,
+           has_function_privilege('flpc_reader', p.oid, 'execute') as reader_runs
+      from pg_proc p where p.pronamespace = 'flpc'::regnamespace and p.prosrc ~ 'extensions[.]' order by 1`))];
+  assert.ok(setUpOnly.some((f) => f.proname === "create_token"));
+  for (const f of setUpOnly) assert.deepEqual([f.app_owns, f.app_runs, f.reader_runs], [false, false, false], f.proname);
+  const made = (await sql.unsafe("select token from flpc.create_token('roles-test', 1, '{read}')"))[0].token as string;
+  assert.match(made, /^flpc_/);
+  await sql.unsafe("select flpc.revoke_token('roles-test')");
+  await assert.rejects(() => app.unsafe("select token from flpc.create_token('by-app', 1, '{read}')"), /permission denied/);
   // It can do its work: read, write and reload its own tables.
   assert.ok(Number((await app.unsafe("select count(*)::int as n from flpc.facts"))[0].n) > 0);
   await app.unsafe("insert into flpc.meta (key, value) values ('role_test', 'x') on conflict (key) do update set value = excluded.value");
@@ -90,6 +104,24 @@ test("the check notices a right that should not be there", async () => {
     assert.ok(held.some((h) => h === "flpc_reader: can use schema other_app"), held.join(" | "));
   } finally {
     await sql.unsafe("revoke select on other_app.ledger from flpc_reader; revoke usage on schema other_app from flpc_reader");
+  }
+});
+
+test("the check notices a function elsewhere that runs with its owner's rights and that anyone may call", async () => {
+  // In a shared project another app may have such a function. To flpc_reader, which runs SQL
+  // a chatbot wrote, it would be a way into that app's data.
+  await sql.unsafe(`
+    create function public.other_apps_door() returns setof other_app.ledger language sql security definer as 'select * from other_app.ledger';
+    create function public.harmless() returns int language sql as 'select 1';`);
+  try {
+    const held = [...(await sql.unsafe(readFileSync(`${REPO}supabase/verify-roles.sql`, "utf8")))].map((r) => `${r.role}: ${r.what} ${r.detail}`);
+    for (const who of ["flpc_app", "flpc_reader"]) assert.ok(held.includes(`${who}: can call a function that runs as its owner other_apps_door()`), held.join(" | "));
+    assert.ok(!held.some((h) => h.includes("harmless")), held.join(" | "));
+    // Closed to everyone but its own app, it is no longer listed.
+    await sql.unsafe("revoke all on function public.other_apps_door() from public");
+    assert.deepEqual([...(await sql.unsafe(readFileSync(`${REPO}supabase/verify-roles.sql`, "utf8")))], []);
+  } finally {
+    await sql.unsafe("drop function if exists public.other_apps_door(); drop function if exists public.harmless()");
   }
 });
 
