@@ -23,7 +23,7 @@ before(async () => {
   let adminUrl: string;
   ({ sql, url: adminUrl } = await testDatabase());
   // The handler runs as the function does when hosted: as its own login, flpc_app, which
-  // owns schema flpc and nothing else. `sql` stays the administrator, for set-up only.
+  // owns nothing: it may read flpc's data, time-stamp tokens and call the loader. `sql` stays the administrator, for set-up only.
   await sql.unsafe("ALTER ROLE flpc_app LOGIN PASSWORD 'flpc-test-only'");
   const appUrl = new URL(adminUrl);
   appUrl.username = "flpc_app";

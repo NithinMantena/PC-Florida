@@ -3,7 +3,8 @@
 The hosted API is one Supabase Edge Function (`flpc`) plus one Postgres schema
 (`flpc`) inside an existing Supabase project, which it may share with other apps. It
 cannot touch their tables: the function connects as its own database login,
-`flpc_app`, which owns schema `flpc` and has no rights anywhere else.
+`flpc_app`, which owns nothing: it may read `flpc`'s data and load new data through one
+fixed function, and has no rights anywhere else.
 
 Which project it lives in is chosen when the set-up script is run (`-ProjectRef`).
 
@@ -13,7 +14,7 @@ workbook to GitHub.
 | What it adds to the project | Size |
 |---|---|
 | Schema `flpc`: data tables, API tokens, load history | about 3 MB of the 500 MB database |
-| Role `flpc_app`: the function's own login. Owns schema `flpc`, nothing else | — |
+| Role `flpc_app`: the function's own login. Owns nothing; reads `flpc`, loads through `flpc.load_bundle` | — |
 | Role `flpc_reader`: read-only login used only by the `run_sql` tool | — |
 | Edge Function `flpc` | 1 function; each call returns 2–8 KB |
 

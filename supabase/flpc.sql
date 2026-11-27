@@ -143,10 +143,16 @@ $$;
 -- (written by etl/ingest.py --bundle / --push).
 -- ---------------------------------------------------------------------------
 
+-- It runs with its owner's rights (security definer), so that the Edge Function's own login,
+-- flpc_app, needs no right to alter or empty a table: it may only call this. What this can
+-- touch is fixed below: the ten data tables of schema flpc, by name, and nothing a caller
+-- sends can widen that (table names come from the list, column names are checked and quoted,
+-- values are cast to the column's own type).
 create or replace function flpc.load_bundle(p jsonb, p_token_name text default null)
 returns jsonb
 language plpgsql
-set search_path = flpc, pg_catalog
+security definer
+set search_path = pg_catalog, flpc, pg_temp
 as $$
 declare
   tables constant text[] := array['meta', 'periods', 'companies', 'groups', 'policy_types', 'metrics',
@@ -232,7 +238,7 @@ $$;
 
 -- ---------------------------------------------------------------------------
 -- Lock it down. Nothing in flpc is reachable by the project's anon /
--- authenticated API roles; the Edge Function connects as the owner.
+-- authenticated API roles; the Edge Function connects as its own login, flpc_app (see the end).
 -- ---------------------------------------------------------------------------
 
 do $$
@@ -297,17 +303,20 @@ end $$;
 --
 -- The Edge Function must not connect as the project's `postgres` role: that
 -- role can read and write every schema in the project, and this code comes
--- from a public repository. flpc_app owns schema flpc and everything in it,
--- and has no rights anywhere else. The function is given its connection as
--- the secret FLPC_DB_URL and refuses to start without it.
+-- from a public repository. It connects as flpc_app instead (the secret
+-- FLPC_DB_URL; it refuses to start without it).
+--
+-- flpc_app OWNS NOTHING. It may read the data tables, check and time-stamp API
+-- tokens, read the run_sql login's password, and call flpc.load_bundle. It
+-- cannot create, alter or drop anything, in flpc or anywhere else: no table,
+-- no function, no trigger. That matters because whoever sets this up later
+-- runs this file, and flpc.create_token, as the project's own role: if
+-- flpc_app could change a function or put a trigger on a table here, taking
+-- over flpc_app would become taking over the project the next time set-up ran.
 --
 -- The role is created without a password, so it cannot log in until the
--- set-up script (scripts/connect-supabase.ps1) gives it a random one and puts
--- the connection string in the function's secrets. Re-running this file keeps
--- the password.
---
--- This section stays last: anything created above by whoever ran this file is
--- handed to flpc_app here.
+-- set-up script (scripts/connect-supabase.ps1) gives it one and puts the
+-- connection string in the function's secrets. Re-running this file keeps it.
 -- ---------------------------------------------------------------------------
 do $$
 begin
@@ -318,51 +327,38 @@ end $$;
 alter role flpc_app noinherit connection limit 6;
 alter role flpc_app set statement_timeout = '60s';
 alter role flpc_app set idle_in_transaction_session_timeout = '30s';
+alter role flpc_app set search_path = flpc;
 
--- Whoever runs this file must be able to hand objects over, and still manage them afterwards.
--- From Postgres 16 that takes the right to SET ROLE to flpc_app, which the role's creator does
--- not have until it is granted (the creator only has the right to administer the role).
+-- Start from nothing, so a right given by an older version of this file does not linger.
+revoke all on schema flpc from flpc_app;
+revoke all on all tables in schema flpc from flpc_app;
+revoke all on all sequences in schema flpc from flpc_app;
+revoke all on all functions in schema flpc from flpc_app;
+
+grant usage on schema flpc to flpc_app;
+do $$
+declare t text;
+begin
+  -- Tables it reads. Row-level security is on for every table, so each needs a policy too.
+  foreach t in array array['meta', 'periods', 'companies', 'groups', 'policy_types', 'metrics', 'facts',
+                           'suppressed', 'published_totals', 'summary_a', 'loads', 'api_tokens', 'secrets'] loop
+    execute format('grant select on flpc.%I to flpc_app', t);
+    if not exists (select 1 from pg_policies where schemaname = 'flpc' and tablename = t and policyname = 'app_select') then
+      execute format('create policy app_select on flpc.%I for select to flpc_app using (true)', t);
+    end if;
+  end loop;
+end $$;
+-- The one thing it writes directly: when a token was last used. That column only.
+grant update (last_used_at) on flpc.api_tokens to flpc_app;
 do $$
 begin
-  if current_setting('server_version_num')::int >= 160000 then
-    execute format('grant flpc_app to %I with set true, inherit true', current_user);
-  elsif not pg_has_role(current_user, 'flpc_app', 'member') then
-    execute format('grant flpc_app to %I', current_user);
+  if not exists (select 1 from pg_policies where schemaname = 'flpc' and tablename = 'api_tokens' and policyname = 'app_touch') then
+    create policy app_touch on flpc.api_tokens for update to flpc_app using (true) with check (true);
   end if;
 end $$;
-
-alter schema flpc owner to flpc_app;
-do $$
-declare o record;
-begin
-  for o in select c.oid::regclass as name, c.relkind from pg_class c
-            where c.relnamespace = 'flpc'::regnamespace and c.relkind in ('r', 'p', 'v', 'm', 'S')
-              and c.relowner <> 'flpc_app'::regrole
-              -- a sequence owned by a column moves with its table
-              and not (c.relkind = 'S' and exists (select 1 from pg_depend d where d.objid = c.oid and d.deptype in ('a', 'i')))
-  loop
-    execute format('alter %s %s owner to flpc_app',
-                   case o.relkind when 'v' then 'view' when 'm' then 'materialized view' when 'S' then 'sequence' else 'table' end, o.name);
-  end loop;
-  -- The functions that make and revoke tokens use pgcrypto, which lives in schema
-  -- `extensions`. flpc_app has no right to that schema and is not given one. Those
-  -- functions are only ever run by whoever sets this up (never by the Edge Function), so
-  -- they stay with that role; nobody else may execute them.
-  for o in select p.oid::regprocedure as name, p.prokind from pg_proc p
-            where p.pronamespace = 'flpc'::regnamespace and p.proowner <> 'flpc_app'::regrole
-              and p.prosrc !~ 'extensions\.'
-  loop
-    execute format('alter %s %s owner to flpc_app', case o.prokind when 'p' then 'procedure' else 'function' end, o.name);
-  end loop;
-end $$;
-
--- flpc_app may not run the set-up-only functions, and needs no right to do so.
-do $$
-declare f record;
-begin
-  for f in select p.oid::regprocedure as name from pg_proc p
-            where p.pronamespace = 'flpc'::regnamespace and p.prosrc ~ 'extensions\.'
-  loop
-    execute format('revoke all on function %s from public, flpc_app, flpc_reader', f.name);
-  end loop;
-end $$;
+-- Loading data: only through the function, which runs with its owner's rights and fixed code.
+revoke all on function flpc.load_bundle(jsonb, text) from public;
+grant execute on function flpc.load_bundle(jsonb, text) to flpc_app;
+-- Making and revoking tokens is set-up work, done by whoever runs this file. Not for the
+-- function's login, nor the read-only one.
+revoke all on function flpc.create_token(text, int, text[]), flpc.revoke_token(text) from public, flpc_app, flpc_reader;

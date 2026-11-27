@@ -127,8 +127,9 @@ metrics from the summed columns, so ratios are always ratio-of-sums.
 - **Platform JWT check off** (`verify_jwt = false`): connectors send our token, not
   a Supabase JWT. Every route except `/`, `/health` and `/openapi.json` requires a
   token.
-- **Isolation from the function's side:** `flpc_app` owns schema `flpc` and holds no
-  right anywhere else in the project; `supabase/verify-roles.sql` checks it (no rows).
+- **Isolation from the function's side:** `flpc_app` owns nothing. It may read `flpc`'s data,
+  time-stamp tokens and call the loader function, and holds no right anywhere else in the
+  project. It cannot create, alter or drop anything, so taking it over plants nothing; `supabase/verify-roles.sql` checks it (no rows).
 - **Isolation from the other apps' side:** the `flpc` schema has row-level security
   enabled, no grants to `anon`/`authenticated`/`public`, and is not an exposed API
   schema.

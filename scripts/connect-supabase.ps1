@@ -13,8 +13,8 @@
 
   What it does:
     1. runs supabase/flpc.sql in the project (Management API = SQL Editor)
-    1b. gives the function its own database login, flpc_app (it owns schema flpc
-       and nothing else), puts that connection in the function's secret
+    1b. gives the function its own database login, flpc_app (it owns nothing: it
+       may read flpc's data and load through one fixed function), puts that connection in the function's secret
        FLPC_DB_URL, and checks that flpc_app and flpc_reader hold nothing
        outside flpc. The function never connects as the project's own login.
     2. creates API tokens: github-loader (load), chatbots (claude.ai/ChatGPT URL),

@@ -6,8 +6,8 @@
 //   supabase functions deploy flpc --project-ref <ref> --no-verify-jwt
 //
 // Environment: SUPABASE_URL (provided by Supabase), and the secret FLPC_DB_URL:
-// the connection of the function's own login, flpc_app, which owns schema flpc
-// and has no rights anywhere else (supabase/flpc.sql; set by
+// the connection of the function's own login, flpc_app, which owns nothing: it
+// may read flpc's data and load through flpc.load_bundle, and has no rights anywhere else (supabase/flpc.sql; set by
 // scripts/connect-supabase.ps1). Optional: FLPC_PUBLIC_URL (advertised base URL).
 //
 // SUPABASE_DB_URL, which Supabase gives every function, is the project's

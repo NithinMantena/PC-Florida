@@ -1,5 +1,5 @@
--- What flpc_app and flpc_reader can do OUTSIDE schema flpc. The right answer is
--- no rows. Run after supabase/flpc.sql (scripts/connect-supabase.ps1 does, and
+-- What flpc_app and flpc_reader can do OUTSIDE schema flpc, and anything they
+-- own or may create ANYWHERE, schema flpc included. The right answer is no rows. Run after supabase/flpc.sql (scripts/connect-supabase.ps1 does, and
 -- stops if this returns anything).
 --
 -- Rights that every login has through PUBLIC (reading the system catalogs,
@@ -23,16 +23,13 @@ union all
 select r.rolname, 'owns ' || case c.relkind when 'S' then 'sequence' when 'v' then 'view' else 'table' end, c.oid::regclass::text
   from r join pg_class c on c.relowner = r.oid
  -- Postgres keeps a table's long values in its own pg_toast storage, owned with the table: not counted.
- where c.relnamespace <> 'flpc'::regnamespace and c.relkind in ('r', 'p', 'v', 'm', 'S', 'f')
-   and c.relnamespace <> 'pg_toast'::regnamespace
+ where c.relkind in ('r', 'p', 'v', 'm', 'S', 'f') and c.relnamespace <> 'pg_toast'::regnamespace
 union all
 select r.rolname, 'owns schema', n.nspname
   from r join pg_namespace n on n.nspowner = r.oid
- where n.nspname <> 'flpc'
 union all
 select r.rolname, 'owns function', p.oid::regprocedure::text
   from r join pg_proc p on p.proowner = r.oid
- where p.pronamespace <> 'flpc'::regnamespace
 union all
 select r.rolname, 'table right: ' || g.privilege_type, g.table_schema || '.' || g.table_name
   from r join information_schema.role_table_grants g on g.grantee = r.rolname
@@ -46,7 +43,7 @@ select r.rolname, 'can ' || pr.p || ' table', c.oid::regclass::text
    and has_table_privilege(r.oid, c.oid, pr.p)
 union all
 select r.rolname, 'can create in schema', n.nspname
-  from r join pg_namespace n on n.nspname not in ('flpc') and n.nspname not like 'pg\_%'
+  from r join pg_namespace n on n.nspname not like 'pg\_%'
  where has_schema_privilege(r.oid, n.oid, 'CREATE')
 union all
 select r.rolname, 'can use schema', n.nspname
@@ -75,6 +72,12 @@ select r.rolname, 'can call a function that runs as its owner', p.oid::regproced
   join pg_namespace n on n.oid = p.pronamespace
  where n.nspname not in ('flpc', 'pg_catalog', 'information_schema') and n.nspname not like 'pg\_%'
    and has_schema_privilege(r.oid, n.oid, 'USAGE') and has_function_privilege(r.oid, p.oid, 'EXECUTE')
+union all
+-- inside flpc: nothing that changes a table's shape or lets it run code
+select r.rolname, 'can ' || pr.p || ' on flpc table', c.oid::regclass::text
+  from r cross join (values ('TRUNCATE'), ('TRIGGER'), ('REFERENCES'), ('DELETE'), ('INSERT')) pr(p)
+  join pg_class c on c.relnamespace = 'flpc'::regnamespace and c.relkind in ('r', 'p')
+ where has_table_privilege(r.oid, c.oid, pr.p)
 union all
 select r.rolname, 'can use foreign server', s.srvname
   from r join pg_foreign_server s on has_server_privilege(r.oid, s.oid, 'USAGE')

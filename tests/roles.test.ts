@@ -1,5 +1,6 @@
 // The function's own login, flpc_app, and the read-only login, flpc_reader:
-// what they own, and that neither can reach anything outside schema flpc.
+// that they own nothing, that flpc_app can change only what it is meant to,
+// and that neither can reach anything outside schema flpc.
 // In a real project other apps' tables sit beside this one.
 
 import assert from "node:assert/strict";
@@ -7,7 +8,7 @@ import { readFileSync } from "node:fs";
 import { after, before, test } from "node:test";
 import { connect, type Sql } from "../supabase/functions/_shared/flpc/pg.ts";
 import { appDbUrl } from "../supabase/functions/_shared/flpc/server.ts";
-import { dropTestDatabase, REPO, testDatabase } from "./helpers.ts";
+import { bundleText, dropTestDatabase, REPO, testDatabase } from "./helpers.ts";
 
 let sql: Sql;
 let app: Sql;
@@ -43,33 +44,53 @@ after(async () => {
   await dropTestDatabase(sql);
 });
 
-test("flpc_app owns schema flpc and everything in it", async () => {
-  const notOwned = await sql.unsafe(`
-    select c.oid::regclass::text as name from pg_class c
-     where c.relnamespace = 'flpc'::regnamespace and c.relkind in ('r', 'p', 'v', 'm') and c.relowner <> 'flpc_app'::regrole
-    union all
-    select p.oid::regprocedure::text from pg_proc p where p.pronamespace = 'flpc'::regnamespace and p.proowner <> 'flpc_app'::regrole
-       and p.prosrc !~ 'extensions[.]'
-    union all
-    select n.nspname from pg_namespace n where n.nspname = 'flpc' and n.nspowner <> 'flpc_app'::regrole`);
-  assert.deepEqual([...notOwned], []);
-  // The functions that make and revoke tokens use pgcrypto in schema `extensions`, which
-  // flpc_app has no right to. They are for set-up only: they stay with whoever set this up,
-  // still work for that role, and the function's login may not run them.
-  const setUpOnly = [...(await sql.unsafe(`
-    select p.proname, p.proowner = 'flpc_app'::regrole as app_owns, has_function_privilege('flpc_app', p.oid, 'execute') as app_runs,
-           has_function_privilege('flpc_reader', p.oid, 'execute') as reader_runs
-      from pg_proc p where p.pronamespace = 'flpc'::regnamespace and p.prosrc ~ 'extensions[.]' order by 1`))];
-  assert.ok(setUpOnly.some((f) => f.proname === "create_token"));
-  for (const f of setUpOnly) assert.deepEqual([f.app_owns, f.app_runs, f.reader_runs], [false, false, false], f.proname);
+test("flpc_app owns nothing, and can change nothing but data it is meant to", async () => {
+  const owned = await sql.unsafe(`
+    select c.oid::regclass::text as name from pg_class c where c.relowner in ('flpc_app'::regrole, 'flpc_reader'::regrole) and c.relnamespace <> 'pg_toast'::regnamespace
+    union all select p.oid::regprocedure::text from pg_proc p where p.proowner in ('flpc_app'::regrole, 'flpc_reader'::regrole)
+    union all select n.nspname from pg_namespace n where n.nspowner in ('flpc_app'::regrole, 'flpc_reader'::regrole)`);
+  assert.deepEqual([...owned], []);
+  // It can do its work: read the data, time-stamp a token, read the run_sql login's password.
+  assert.ok(Number((await app.unsafe("select count(*)::int as n from flpc.facts"))[0].n) > 0);
+  await sql.unsafe("select flpc.revoke_token('roles-test')");
   const made = (await sql.unsafe("select token from flpc.create_token('roles-test', 1, '{read}')"))[0].token as string;
   assert.match(made, /^flpc_/);
+  assert.equal((await app.unsafe("update flpc.api_tokens set last_used_at = now() where name = 'roles-test' returning 1")).length, 1);
+  assert.equal((await app.unsafe("select 1 from flpc.secrets where key = 'reader_password'")).length, 1);
+  // Nothing in flpc can be made, reshaped, emptied or given code by it. If it could, whoever
+  // took it over could plant something that the project's own role runs at the next set-up.
+  for (const statement of [
+    "create table flpc.planted (id int)",
+    "create function flpc.planted() returns int language sql as 'select 1'",
+    "create or replace function flpc.create_token(p_name text, p_days int default 365, p_scopes text[] default '{read}') returns table (name text, token text, scopes text[], expires_at timestamptz) language sql as 'select null::text, null::text, null::text[], null::timestamptz'",
+    "create or replace function flpc.load_bundle(p jsonb, p_token_name text default null) returns jsonb language sql as 'select null::jsonb'",
+    "create trigger planted before insert on flpc.secrets for each row execute function pg_catalog.suppress_redundant_updates_trigger()",
+    "create trigger planted before insert on flpc.facts for each row execute function pg_catalog.suppress_redundant_updates_trigger()",
+    "alter table flpc.facts add column planted int",
+    "alter table flpc.api_tokens disable row level security",
+    "create policy planted on flpc.api_tokens for all to public using (true)",
+    "drop function flpc.revoke_token(text)",
+    "drop table flpc.loads",
+    "truncate flpc.facts",
+    "delete from flpc.facts",
+    "insert into flpc.meta (key, value) values ('planted', 'x')",
+    "insert into flpc.secrets (key, value) values ('planted', 'x')",
+    "update flpc.secrets set value = 'x'",
+    "update flpc.api_tokens set scopes = '{load}'",
+    "update flpc.api_tokens set revoked_at = null",
+    "insert into flpc.api_tokens (name, token_hash, scopes) values ('planted', 'x', '{load}')",
+    "select token from flpc.create_token('by-app', 1, '{read}')",
+    "select flpc.revoke_token('roles-test')",
+  ]) {
+    await assert.rejects(() => app.unsafe(statement), /permission denied|must be owner|must be able|not permitted|row-level security/i, statement);
+  }
+  // The one way it changes data: the loader function, whose code is fixed and not its own.
+  const before = Number((await sql.unsafe("select count(*)::int as n from flpc.facts"))[0].n);
+  const [{ r }] = await app.unsafe("select flpc.load_bundle($1::text::jsonb, 'roles-test') as r", [bundleText()]);
+  assert.equal(Number((r as { rows: { facts: number } }).rows.facts), before);
+  // That function can be made to touch nothing but flpc's own data tables.
+  await assert.rejects(() => app.unsafe("select flpc.load_bundle('{\"format\": 1, \"tables\": {}}'::jsonb)"), /bundle is missing table/);
   await sql.unsafe("select flpc.revoke_token('roles-test')");
-  await assert.rejects(() => app.unsafe("select token from flpc.create_token('by-app', 1, '{read}')"), /permission denied/);
-  // It can do its work: read, write and reload its own tables.
-  assert.ok(Number((await app.unsafe("select count(*)::int as n from flpc.facts"))[0].n) > 0);
-  await app.unsafe("insert into flpc.meta (key, value) values ('role_test', 'x') on conflict (key) do update set value = excluded.value");
-  await app.unsafe("delete from flpc.meta where key = 'role_test'");
 });
 
 test("neither login can reach anything outside flpc", async () => {

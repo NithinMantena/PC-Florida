@@ -17,7 +17,7 @@ import { type Db, Store } from "./store.ts";
 import { OPERATIONS, OPS, OPS_BY_PATH, runOperation, SERVER } from "./tools.ts";
 
 export interface AppDeps {
-  /** Owner connection: tools, token checks, data loads. */
+  /** The function's own connection (flpc_app when hosted): tools, token checks, data loads. */
   db: Db;
   /** Read-only connection for run_sql (flpc_reader role), or null when unavailable. */
   reader: () => Promise<Db | null>;
